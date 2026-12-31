@@ -76,6 +76,69 @@ try {
     Assert-True (Remove-CompanionPairedDevice -DeviceId $devId -DataDirectoryOverride $tmpRoot) 'Revokes paired device'
     Assert-True (@(Get-CompanionPairedDevices -DataDirectoryOverride $tmpRoot).Count -eq 0) 'Device list empty after revocation'
 
+    # QR generation with TEMP unset (Linux) and set.
+    # Stub only the optional Pillow dependency so this runs without extra packages.
+    $savedTemp = [System.Environment]::GetEnvironmentVariable('TEMP', 'Process')
+    $savedPythonPath = [System.Environment]::GetEnvironmentVariable('PYTHONPATH', 'Process')
+    $originalConvertToWinArg = (Get-Item -LiteralPath 'function:ConvertTo-WinArg').ScriptBlock
+    $qrRecordedPaths = New-Object System.Collections.Generic.List[string]
+    $qrStub = @'
+import sys
+import types
+
+pil = types.ModuleType("PIL")
+image = types.ModuleType("PIL.Image")
+draw = types.ModuleType("PIL.ImageDraw")
+
+class StubImage:
+    def save(self, path, format):
+        with open(path, "wb") as f:
+            f.write(b"test image")
+
+class StubDraw:
+    def rectangle(self, *args, **kwargs):
+        pass
+
+image.new = lambda *args: StubImage()
+draw.Draw = lambda *args: StubDraw()
+pil.Image = image
+pil.ImageDraw = draw
+sys.modules.update({"PIL": pil, "PIL.Image": image, "PIL.ImageDraw": draw})
+'@
+    [System.IO.File]::WriteAllText((Join-Path $tmpRoot 'sitecustomize.py'), $qrStub, [System.Text.UTF8Encoding]::new($false))
+    try {
+        [System.Environment]::SetEnvironmentVariable('PYTHONPATH', $tmpRoot, 'Process')
+        function ConvertTo-WinArg {
+            param([Parameter(Mandatory = $true)][string]$Value)
+            $qrRecordedPaths.Add($Value)
+            return (& $originalConvertToWinArg -Value $Value)
+        }
+        foreach ($tempMode in @('unset', 'set')) {
+            if ($tempMode -eq 'unset') {
+                [System.Environment]::SetEnvironmentVariable('TEMP', $null, 'Process')
+            } else {
+                [System.Environment]::SetEnvironmentVariable('TEMP', $tmpRoot, 'Process')
+            }
+            $qrOut = Join-Path $tmpRoot ('qr-' + $tempMode + '.png')
+            $qrRecordedPaths.Clear()
+            $qrOk = New-CompanionQrPng -PayloadJson '{"test":true}' -OutputPath $qrOut
+            Assert-True ($qrOk -eq $true -and (Test-Path -LiteralPath $qrOut -PathType Leaf)) "Generates QR PNG when TEMP is $tempMode"
+            $qrPayload = $qrRecordedPaths[1]
+            Assert-True ((Split-Path -Parent $qrPayload).TrimEnd([char[]]@('/', '\')) -eq [System.IO.Path]::GetTempPath().TrimEnd([char[]]@('/', '\'))) "Uses system temp directory for QR payload when TEMP is $tempMode"
+            Assert-True (-not (Test-Path -LiteralPath $qrPayload)) "Removes QR payload after success when TEMP is $tempMode"
+
+            $qrRecordedPaths.Clear()
+            $qrBadOut = Join-Path (Join-Path $tmpRoot 'missing') 'qr.png'
+            $qrFailed = New-CompanionQrPng -PayloadJson '{"test":true}' -OutputPath $qrBadOut
+            Assert-True ($qrFailed -eq $false) "Reports QR generation failure when TEMP is $tempMode"
+            Assert-True (-not (Test-Path -LiteralPath $qrRecordedPaths[1])) "Removes QR payload after failure when TEMP is $tempMode"
+        }
+    } finally {
+        Set-Item -LiteralPath 'function:ConvertTo-WinArg' -Value $originalConvertToWinArg
+        [System.Environment]::SetEnvironmentVariable('TEMP', $savedTemp, 'Process')
+        [System.Environment]::SetEnvironmentVariable('PYTHONPATH', $savedPythonPath, 'Process')
+    }
+
     # ASCII check on main UI
     $uiPath = Join-Path $repoRoot 'src\NSCloudDrive.ps1'
     $nonAscii = @([System.IO.File]::ReadAllBytes($uiPath) | Where-Object { $_ -gt 127 }).Count
